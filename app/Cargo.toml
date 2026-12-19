@@ -1,0 +1,18 @@
+[package]
+name = "renovice-luau-sdk-app"
+version = "1.0.0"
+edition = "2021"
+description = "RENOVICE Luau SDK — Standalone Warframe U45 DE Luau Extractor, Raw/Semantic Decompiler, Viewer & Recompiler"
+
+[[bin]]
+name = "RenoviceLuauSDK"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+oozextract = "0.4"
+rayon = "1.10"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

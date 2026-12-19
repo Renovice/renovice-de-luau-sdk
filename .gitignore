@@ -1,9 +1,13 @@
 # Local work and generated reports
 work/
+workspace/
 stage/
 out/
 *.tmp
 *.new.exe
+
+# Rust GUI app build products
+app/target/
 
 # .NET and editor build products
 semantic-sdk/Build/

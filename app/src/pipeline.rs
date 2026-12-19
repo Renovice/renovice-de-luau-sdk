@@ -1,10 +1,27 @@
-use crate::extract::{fnv1a64_hex, sha256_hex};
+use crate::extract::{fnv1a64_hex, sha256_hex, win_long_path};
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn short_tmp_root() -> PathBuf {
+    let dir = std::env::temp_dir().join("rlsdk_t");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn next_tmp_tag() -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{}", std::process::id(), seq)
+}
+
+fn needs_short_path(p: &Path) -> bool {
+    p.as_os_str().len() >= 225
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -100,7 +117,9 @@ pub fn detect_is_u45_source(source: &str) -> bool {
 
 /// Decompile one `.lua_B` file into raw bytecode-exact Luau source.
 pub fn decompile_single(sdk: &SdkPaths, stock_file: &Path, out_luau: &Path) -> Result<String, String> {
-    let bytes = fs::read(stock_file)
+    let stock_io = win_long_path(stock_file);
+    let out_io = win_long_path(out_luau);
+    let bytes = fs::read(&stock_io)
         .map_err(|e| format!("Failed reading {}: {e}", stock_file.display()))?;
     let is_u45 = detect_is_u45_bytes(&bytes);
     let mode = if is_u45 {
@@ -108,18 +127,40 @@ pub fn decompile_single(sdk: &SdkPaths, stock_file: &Path, out_luau: &Path) -> R
     } else {
         "decompile-mod-u44"
     };
-    if let Some(parent) = out_luau.parent() {
+    if let Some(parent) = out_io.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     }
+
+    // C++ derecomp.exe uses narrow Win32 paths (MAX_PATH=260). Stage through a short
+    // temp path whenever input or output approaches MAX_PATH so zero modules are skipped.
+    let use_short = needs_short_path(stock_file) || needs_short_path(out_luau);
+    let (cmd_in, cmd_out, cleanup_in, cleanup_out) = if use_short {
+        let root = short_tmp_root();
+        let tag = next_tmp_tag();
+        let ti = root.join(format!("in_{tag}.lua_B"));
+        let to = root.join(format!("out_{tag}.luau"));
+        fs::write(&ti, &bytes).map_err(|e| format!("Failed staging temp input: {e}"))?;
+        (ti.clone(), to.clone(), Some(ti), Some(to))
+    } else {
+        (stock_file.to_path_buf(), out_luau.to_path_buf(), None, None)
+    };
+
     let out = silent_cmd(&sdk.derecomp_exe)
         .current_dir(&sdk.root)
         .arg(mode)
-        .arg(stock_file)
-        .arg(out_luau)
+        .arg(&cmd_in)
+        .arg(&cmd_out)
         .output()
         .map_err(|e| format!("Failed running derecomp.exe: {e}"))?;
+
+    if let Some(ref p) = cleanup_in {
+        let _ = fs::remove_file(p);
+    }
     if !out.status.success() {
+        if let Some(ref p) = cleanup_out {
+            let _ = fs::remove_file(p);
+        }
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         return Err(format!(
@@ -129,8 +170,15 @@ pub fn decompile_single(sdk: &SdkPaths, stock_file: &Path, out_luau: &Path) -> R
             stdout.trim()
         ));
     }
-    fs::read_to_string(out_luau)
-        .map_err(|e| format!("Failed reading decompiled output {}: {e}", out_luau.display()))
+
+    let text = fs::read_to_string(&cmd_out)
+        .map_err(|e| format!("Failed reading decompiled output {}: {e}", cmd_out.display()))?;
+    if let Some(ref p) = cleanup_out {
+        fs::write(&out_io, &text)
+            .map_err(|e| format!("Failed writing {}: {e}", out_luau.display()))?;
+        let _ = fs::remove_file(p);
+    }
+    Ok(text)
 }
 
 pub struct BatchDecompileSummary {
@@ -162,7 +210,13 @@ pub fn decompile_all(
                 .unwrap_or(false)
         })
         .collect();
-    files.sort();
+    // Longest-processing-time-first (largest .lua_B first) so giant modules like
+    // LoadOutRedux start at t=0 in parallel instead of stalling at the tail.
+    files.sort_by(|a, b| {
+        let sa = fs::metadata(win_long_path(a)).map(|m| m.len()).unwrap_or(0);
+        let sb = fs::metadata(win_long_path(b)).map(|m| m.len()).unwrap_or(0);
+        sb.cmp(&sa).then_with(|| a.cmp(b))
+    });
 
     progress_done.store(0, Ordering::Relaxed);
     progress_total.store(files.len(), Ordering::Relaxed);
@@ -179,7 +233,7 @@ pub fn decompile_all(
             .unwrap_or("")
             .trim_end_matches(".lua_B");
         let out_luau = raw_dir.join(format!("{stem}.luau"));
-        if !overwrite && out_luau.is_file() {
+        if !overwrite && win_long_path(&out_luau).is_file() {
             skipped.fetch_add(1, Ordering::Relaxed);
             progress_done.fetch_add(1, Ordering::Relaxed);
             return;
@@ -220,13 +274,11 @@ pub fn semanticize_single(
     stock_dir: Option<&Path>,
     out_sem_luau: &Path,
 ) -> Result<String, String> {
-    let tmp_root = out_sem_luau
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".sem_tmp")
-        .join(module_name);
+    // Always stage inside a short %TEMP% root with short folder "m0" so deep OneDrive/user
+    // paths and 150+ char module names never hit Windows MAX_PATH (260).
+    let tmp_root = short_tmp_root().join(format!("s_{}", next_tmp_tag()));
     let _ = fs::remove_dir_all(&tmp_root);
-    let mod_dir = tmp_root.join(module_name);
+    let mod_dir = tmp_root.join("m0");
     fs::create_dir_all(&mod_dir)
         .map_err(|e| format!("Failed creating temp semantic dir: {e}"))?;
 
@@ -235,18 +287,31 @@ pub fn semanticize_single(
         .map_err(|e| format!("Failed writing temp readable.luau: {e}"))?;
 
     let src_sha = sha256_hex(raw_source.as_bytes());
-    let stock_sha = stock_dir
-        .map(|d| d.join(format!("{module_name}.lua_B")))
-        .filter(|p| p.is_file())
-        .and_then(|p| fs::read(&p).ok())
-        .map(|b| sha256_hex(&b));
+    let mut staged_stock_dir: Option<PathBuf> = None;
+    let mut stock_sha: Option<String> = None;
+    if let Some(sd) = stock_dir.filter(|d| d.is_dir()) {
+        let orig_stock = win_long_path(&sd.join(format!("{module_name}.lua_B")));
+        if let Ok(b) = fs::read(&orig_stock) {
+            stock_sha = Some(sha256_hex(&b));
+            if needs_short_path(&sd.join(format!("{module_name}.lua_B"))) {
+                let st_dir = tmp_root.join("st");
+                let _ = fs::create_dir_all(&st_dir);
+                let st_file = st_dir.join(format!("{module_name}.lua_B"));
+                if fs::write(&st_file, &b).is_ok() {
+                    staged_stock_dir = Some(st_dir);
+                }
+            } else {
+                staged_stock_dir = Some(sd.to_path_buf());
+            }
+        }
+    }
 
     let report = serde_json::json!({
         "summary": { "modules": 1 },
         "inputs": {},
         "results": [{
             "module": module_name,
-            "outputDirectory": module_name,
+            "outputDirectory": "m0",
             "sourceSha256": src_sha,
             "stockSha256": stock_sha,
             "edits": [],
@@ -271,7 +336,7 @@ pub fn semanticize_single(
         .arg("--no-cache")
         .arg("--jobs")
         .arg("1");
-    if let Some(sd) = stock_dir.filter(|d| d.is_dir()) {
+    if let Some(ref sd) = staged_stock_dir {
         cmd.arg("--stock").arg(sd);
     }
     if sdk.u45_resolved_names.is_file() {
@@ -296,10 +361,11 @@ pub fn semanticize_single(
 
     let result = fs::read_to_string(&readable_in)
         .map_err(|e| format!("Failed reading semantic result: {e}"))?;
-    if let Some(parent) = out_sem_luau.parent() {
+    let out_io = win_long_path(out_sem_luau);
+    if let Some(parent) = out_io.parent() {
         fs::create_dir_all(parent).ok();
     }
-    fs::write(out_sem_luau, &result)
+    fs::write(&out_io, &result)
         .map_err(|e| format!("Failed writing {}: {e}", out_sem_luau.display()))?;
     let _ = fs::remove_dir_all(&tmp_root);
     Ok(result)
@@ -314,7 +380,7 @@ pub fn semanticize_all(
     progress_done: &Arc<AtomicUsize>,
     progress_total: &Arc<AtomicUsize>,
 ) -> Result<(usize, String), String> {
-    let mut raw_files: Vec<PathBuf> = fs::read_dir(raw_dir)
+    let mut raw_files: Vec<PathBuf> = fs::read_dir(win_long_path(raw_dir))
         .map_err(|e| format!("Failed reading {}: {e}", raw_dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
@@ -332,13 +398,30 @@ pub fn semanticize_all(
     progress_done.store(0, Ordering::Relaxed);
     progress_total.store(raw_files.len(), Ordering::Relaxed);
 
-    let run_dir = sem_dir.join(".batch_run");
+    // Stage inside a short %TEMP% root with compact numeric folders ("m00000") so
+    // deeply nested workspaces never hit Windows MAX_PATH (260).
+    let run_dir = short_tmp_root().join(format!("b_{}", next_tmp_tag()));
     let _ = fs::remove_dir_all(&run_dir);
     fs::create_dir_all(&run_dir)
         .map_err(|e| format!("Failed creating {}: {e}", run_dir.display()))?;
 
+    let mut eff_stock_dir: Option<PathBuf> = stock_dir.filter(|d| d.is_dir()).map(|d| d.to_path_buf());
+    let need_stage_stock = eff_stock_dir
+        .as_ref()
+        .map(|d| d.as_os_str().len() >= 80)
+        .unwrap_or(false);
+    let staged_stock_root = if need_stage_stock {
+        let st = run_dir.join("st");
+        let _ = fs::create_dir_all(&st);
+        eff_stock_dir = Some(st.clone());
+        Some(st)
+    } else {
+        None
+    };
+
     let mut rows = Vec::with_capacity(raw_files.len());
-    for f in &raw_files {
+    let mut idx_to_module: Vec<(String, String)> = Vec::with_capacity(raw_files.len());
+    for (idx, f) in raw_files.iter().enumerate() {
         let module = f
             .file_stem()
             .and_then(|s| s.to_str())
@@ -347,25 +430,35 @@ pub fn semanticize_all(
         if module.is_empty() {
             continue;
         }
-        let mod_dir = run_dir.join(&module);
+        let short_od = format!("m{idx:05}");
+        let mod_dir = run_dir.join(&short_od);
         fs::create_dir_all(&mod_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-        let text = fs::read_to_string(f).map_err(|e| format!("read failed: {e}"))?;
+        let text = fs::read_to_string(win_long_path(f)).map_err(|e| format!("read failed: {e}"))?;
         let src_sha = sha256_hex(text.as_bytes());
         fs::write(mod_dir.join("readable.luau"), &text)
             .map_err(|e| format!("write failed: {e}"))?;
         let stock_sha = stock_dir
-            .map(|d| d.join(format!("{module}.lua_B")))
+            .map(|d| win_long_path(&d.join(format!("{module}.lua_B"))))
             .filter(|p| p.is_file())
-            .and_then(|p| fs::read(&p).ok())
-            .map(|b| sha256_hex(&b));
+            .and_then(|p| {
+                let bytes = fs::read(&p).ok()?;
+                if let Some(ref st_root) = staged_stock_root {
+                    let dst = st_root.join(format!("{module}.lua_B"));
+                    if fs::hard_link(&p, &dst).is_err() {
+                        let _ = fs::write(&dst, &bytes);
+                    }
+                }
+                Some(sha256_hex(&bytes))
+            });
         rows.push(serde_json::json!({
             "module": module,
-            "outputDirectory": module,
+            "outputDirectory": short_od,
             "sourceSha256": src_sha,
             "stockSha256": stock_sha,
             "edits": [],
             "attempts": []
         }));
+        idx_to_module.push((short_od, module));
         progress_done.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -389,7 +482,7 @@ pub fn semanticize_all(
         .arg("--compiler-exe")
         .arg(&sdk.derecomp_exe)
         .arg("--in-place");
-    if let Some(sd) = stock_dir.filter(|d| d.is_dir()) {
+    if let Some(ref sd) = eff_stock_dir {
         cmd.arg("--stock").arg(sd);
     }
     if sdk.u45_resolved_names.is_file() {
@@ -403,6 +496,7 @@ pub fn semanticize_all(
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
+        let _ = fs::remove_dir_all(&run_dir);
         return Err(format!(
             "Batch semanticize failed (exit {:?}): {}{}",
             out.status.code(),
@@ -411,14 +505,13 @@ pub fn semanticize_all(
         ));
     }
 
-    fs::create_dir_all(sem_dir).ok();
+    fs::create_dir_all(win_long_path(sem_dir)).ok();
     let mut copied = 0usize;
-    for f in &raw_files {
-        let module = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let src = run_dir.join(module).join("readable.luau");
-        if src.is_file() {
-            let dst = sem_dir.join(format!("{module}.luau"));
-            if fs::copy(&src, &dst).is_ok() {
+    for (short_od, module) in &idx_to_module {
+        let src = run_dir.join(short_od).join("readable.luau");
+        if let Ok(bytes) = fs::read(&src) {
+            let dst = win_long_path(&sem_dir.join(format!("{module}.luau")));
+            if fs::write(&dst, &bytes).is_ok() {
                 copied += 1;
             }
         }
@@ -452,9 +545,12 @@ pub fn recompile_luau(
     stock_lua_b: Option<&Path>,
     out_recompiled_dir: &Path,
 ) -> Result<RecompileResult, String> {
-    fs::create_dir_all(out_recompiled_dir)
+    fs::create_dir_all(win_long_path(out_recompiled_dir))
         .map_err(|e| format!("Failed creating {}: {e}", out_recompiled_dir.display()))?;
-    let tmp_src = out_recompiled_dir.join(format!(".tmp_{module_name}.luau"));
+    let tag = next_tmp_tag();
+    let tmp_root = short_tmp_root();
+    let tmp_src = tmp_root.join(format!("rc_{tag}.luau"));
+    let tmp_out = tmp_root.join(format!("rc_{tag}.lua_B"));
     fs::write(&tmp_src, source).map_err(|e| format!("Failed writing temp source: {e}"))?;
 
     let is_u45 = detect_is_u45_source(source);
@@ -465,11 +561,11 @@ pub fn recompile_luau(
     };
 
     let stock_key = stock_lua_b
+        .map(win_long_path)
         .filter(|p| p.is_file())
-        .and_then(|p| fs::read(p).ok())
+        .and_then(|p| fs::read(&p).ok())
         .map(|b| fnv1a64_hex(&b));
 
-    let tmp_out = out_recompiled_dir.join(format!(".tmp_{module_name}.lua_B"));
     let out = silent_cmd(&sdk.derecomp_exe)
         .current_dir(&sdk.root)
         .arg(mode)
@@ -493,13 +589,12 @@ pub fn recompile_luau(
 
     let compiled_bytes = fs::read(&tmp_out)
         .map_err(|e| format!("Failed reading compiled output: {e}"))?;
+    let _ = fs::remove_file(&tmp_out);
+
     let key = stock_key.unwrap_or_else(|| fnv1a64_hex(&compiled_bytes));
     let final_path = out_recompiled_dir.join(format!("{key} ({module_name}).lua_B"));
-    fs::rename(&tmp_out, &final_path).or_else(|_| {
-        fs::write(&final_path, &compiled_bytes)?;
-        let _ = fs::remove_file(&tmp_out);
-        Ok::<(), std::io::Error>(())
-    }).map_err(|e| format!("Failed saving {}: {e}", final_path.display()))?;
+    fs::write(win_long_path(&final_path), &compiled_bytes)
+        .map_err(|e| format!("Failed saving {}: {e}", final_path.display()))?;
 
     Ok(RecompileResult {
         out_path: final_path,
@@ -515,14 +610,30 @@ pub fn verify_parity(
     stock_lua_b: &Path,
     cand_lua_b: &Path,
 ) -> Result<(bool, String), String> {
-    let bytes = fs::read(stock_lua_b)
+    let stock_bytes = fs::read(win_long_path(stock_lua_b))
         .map_err(|e| format!("Failed reading {}: {e}", stock_lua_b.display()))?;
-    let is_u45 = detect_is_u45_bytes(&bytes);
+    let is_u45 = detect_is_u45_bytes(&stock_bytes);
+
+    let use_short = needs_short_path(stock_lua_b) || needs_short_path(cand_lua_b);
+    let (arg_stock, arg_cand, cleanup) = if use_short {
+        let tag = next_tmp_tag();
+        let root = short_tmp_root();
+        let ts = root.join(format!("vs_{tag}.lua_B"));
+        let tc = root.join(format!("vc_{tag}.lua_B"));
+        let cand_bytes = fs::read(win_long_path(cand_lua_b))
+            .map_err(|e| format!("Failed reading {}: {e}", cand_lua_b.display()))?;
+        fs::write(&ts, &stock_bytes).map_err(|e| format!("Failed staging stock: {e}"))?;
+        fs::write(&tc, &cand_bytes).map_err(|e| format!("Failed staging candidate: {e}"))?;
+        (ts.clone(), tc.clone(), Some((ts, tc)))
+    } else {
+        (stock_lua_b.to_path_buf(), cand_lua_b.to_path_buf(), None)
+    };
+
     let mut cmd = silent_cmd(&sdk.derecomp_exe);
     cmd.current_dir(&sdk.root)
         .arg("identity-all")
-        .arg(stock_lua_b)
-        .arg(cand_lua_b);
+        .arg(&arg_stock)
+        .arg(&arg_cand);
     if is_u45 {
         cmd.arg("--u45");
     } else {
@@ -531,6 +642,10 @@ pub fn verify_parity(
     let out = cmd
         .output()
         .map_err(|e| format!("Failed running derecomp identity-all: {e}"))?;
+    if let Some((ts, tc)) = cleanup {
+        let _ = fs::remove_file(ts);
+        let _ = fs::remove_file(tc);
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let combined = if stderr.is_empty() {
@@ -624,5 +739,54 @@ mod tests {
         assert!(pass_sem, "Semantic 3-gate parity failed: {msg_sem}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn e2e_deep_long_path_module_over_260_chars() {
+        let sdk = SdkPaths::discover().expect("SdkPaths::discover failed");
+        let long_mod = "Lotus_Weapons_Thanotech_EntFistIncarnon_EntratiFistClawIncarnonEvolutions_EntratiFistClawIncarnonChallenges_EntratiFistClawIncarnonMatchChallengeB";
+        let repo_stock = sdk
+            .root
+            .join("workspace")
+            .join("stock")
+            .join(format!("{long_mod}.lua_B"));
+        if !win_long_path(&repo_stock).is_file() {
+            return;
+        }
+        // Intentionally nest deeper than Windows MAX_PATH (260 chars)!
+        let deep_root = std::env::temp_dir()
+            .join("renovice_deep_long_path_regression_test_folder_segment_one")
+            .join("nested_segment_two_making_total_over_280_chars");
+        let _ = fs::remove_dir_all(win_long_path(&deep_root));
+        let stock_dir = deep_root.join("stock");
+        let raw_dir = deep_root.join("raw");
+        let sem_dir = deep_root.join("semantic");
+        let rec_dir = deep_root.join("recompiled");
+        fs::create_dir_all(win_long_path(&stock_dir)).unwrap();
+
+        let deep_stock = stock_dir.join(format!("{long_mod}.lua_B"));
+        let deep_raw = raw_dir.join(format!("{long_mod}.luau"));
+        let deep_sem = sem_dir.join(format!("{long_mod}.luau"));
+        assert!(
+            deep_raw.as_os_str().len() > 265,
+            "expected path > 265 chars, got {}",
+            deep_raw.as_os_str().len()
+        );
+        fs::copy(win_long_path(&repo_stock), win_long_path(&deep_stock)).unwrap();
+
+        let raw_src = decompile_single(&sdk, &deep_stock, &deep_raw)
+            .expect("decompile_single failed on >265-char path");
+        assert!(win_long_path(&deep_raw).is_file());
+        let sem_src = semanticize_single(&sdk, long_mod, &raw_src, Some(&stock_dir), &deep_sem)
+            .expect("semanticize_single failed on >265-char path");
+        assert!(win_long_path(&deep_sem).is_file());
+        let rc = recompile_luau(&sdk, &sem_src, long_mod, Some(&deep_stock), &rec_dir)
+            .expect("recompile_luau failed on >265-char path");
+        let (pass, msg) = verify_parity(&sdk, &deep_stock, &rc.out_path)
+            .expect("verify_parity failed on >265-char path");
+        println!("Long-path ({} chars) parity pass={pass}: {msg}", deep_raw.as_os_str().len());
+        assert!(pass, "long-path parity failed: {msg}");
+
+        let _ = fs::remove_dir_all(win_long_path(&deep_root));
     }
 }

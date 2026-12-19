@@ -7,6 +7,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// On Windows, prefix paths >= 240 chars with `\\?\` so Rust file I/O never fails on MAX_PATH (260).
+pub fn win_long_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if s.len() >= 240 && !s.starts_with(r"\\?\") {
+            let norm = s.replace('/', "\\");
+            if let Some(rest) = norm.strip_prefix(r"\\") {
+                return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+            }
+            if norm.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(format!(r"\\?\{norm}"));
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 /// DE Luau body-key FNV-1a-64 (exact RENOVICE / OpenWF basis & prime).
 pub fn fnv1a64_hex(bytes: &[u8]) -> String {
     let mut h: u64 = 1_469_598_103_934_665_603;
@@ -246,7 +264,7 @@ pub fn extract_stock_from_warframe(
         match extract_entry(&mut cache_file, &mut extractor, ent) {
             Ok(body) => {
                 let fname = format!("{}_B", p.trim_start_matches('/').replace('/', "_"));
-                let dst = out_stock_dir.join(&fname);
+                let dst = win_long_path(&out_stock_dir.join(&fname));
                 fs::write(&dst, &body)
                     .map_err(|e| format!("Failed writing {}: {e}", dst.display()))?;
                 if is_valid_de_container(&body) {

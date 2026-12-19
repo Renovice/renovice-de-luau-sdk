@@ -8,7 +8,10 @@ mod tree_view;
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
-use extract::{auto_detect_warframe_dir, extract_stock_from_warframe, fnv1a64_hex, is_valid_warframe_dir};
+use extract::{
+    auto_detect_warframe_dir, extract_stock_from_warframe, fnv1a64_hex, is_valid_warframe_dir,
+    win_long_path,
+};
 use highlight::highlight_luau;
 use pipeline::{
     decompile_all, decompile_single, default_output_dir, recompile_luau, semanticize_all,
@@ -316,11 +319,13 @@ impl LuauSdkApp {
 
         // Instant synchronous load if already cached on disk
         let target_path = if semantic { &sem_path } else { &raw_path };
-        if target_path.is_file() {
-            if let Ok(text) = fs::read_to_string(target_path) {
-                let key = stock_path
+        let target_io = win_long_path(target_path);
+        let stock_io = win_long_path(&stock_path);
+        if target_io.is_file() {
+            if let Ok(text) = fs::read_to_string(&target_io) {
+                let key = stock_io
                     .is_file()
-                    .then(|| fs::read(&stock_path).ok().map(|b| fnv1a64_hex(&b)))
+                    .then(|| fs::read(&stock_io).ok().map(|b| fnv1a64_hex(&b)))
                     .flatten();
                 self.editor_text = text.clone();
                 self.clean_text = text;
@@ -350,14 +355,16 @@ impl LuauSdkApp {
 
         std::thread::spawn(move || {
             let res = (|| -> Result<(String, Option<String>), String> {
-                let key = stock_path
+                let stock_io = win_long_path(&stock_path);
+                let raw_io = win_long_path(&raw_path);
+                let key = stock_io
                     .is_file()
-                    .then(|| fs::read(&stock_path).ok().map(|b| fnv1a64_hex(&b)))
+                    .then(|| fs::read(&stock_io).ok().map(|b| fnv1a64_hex(&b)))
                     .flatten();
-                let raw_src = if raw_path.is_file() {
-                    fs::read_to_string(&raw_path)
+                let raw_src = if raw_io.is_file() {
+                    fs::read_to_string(&raw_io)
                         .map_err(|e| format!("Failed reading {}: {e}", raw_path.display()))?
-                } else if stock_path.is_file() {
+                } else if stock_io.is_file() {
                     decompile_single(&sdk, &stock_path, &raw_path)?
                 } else {
                     return Err(format!(
@@ -493,10 +500,11 @@ impl LuauSdkApp {
             return;
         };
         let path = self.active_luau_path(module, self.semantic_mode);
-        if let Some(p) = path.parent() {
+        let path_io = win_long_path(&path);
+        if let Some(p) = path_io.parent() {
             let _ = fs::create_dir_all(p);
         }
-        match fs::write(&path, &self.editor_text) {
+        match fs::write(&path_io, &self.editor_text) {
             Ok(_) => {
                 self.clean_text = self.editor_text.clone();
                 if self.semantic_mode {
@@ -541,7 +549,7 @@ impl LuauSdkApp {
         });
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let sp = stock_path.is_file().then_some(stock_path.as_path());
+            let sp = win_long_path(&stock_path).is_file().then_some(stock_path.as_path());
             let res = recompile_luau(&sdk, &source, &module, sp, &out_dir);
             let _ = tx.send(BgResult::RecompileDone {
                 module,
@@ -561,7 +569,7 @@ impl LuauSdkApp {
             return;
         };
         let stock_path = self.active_stock_path(&module);
-        if !stock_path.is_file() {
+        if !win_long_path(&stock_path).is_file() {
             self.status_line = "No stock .lua_B available to verify against".into();
             self.status_color = ACCENT_AMBER;
             return;
